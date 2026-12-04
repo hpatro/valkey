@@ -39,6 +39,16 @@ double tokenBucket_getRate(tokenBucket *bucket);
 /* Update the refill rate. Tokens are clamped to the new bucket capacity. */
 void tokenBucket_setRate(tokenBucket *bucket, double new_rate);
 
+/* Update how many seconds of idle accumulation the bucket holds. This also
+ * bounds how far force-consumed debt can go below zero. Tokens are clamped to
+ * the new bucket capacity. */
+void tokenBucket_setBurstTime(tokenBucket *bucket, double max_burst_time_secs);
+
+/* Update the refill rate and the burst time together, so that tokens and debt are
+ * clamped once, to the final capacity. Setting them one after the other clamps to an
+ * intermediate capacity, which can forgive debt or drop saved tokens. */
+void tokenBucket_setRateAndBurstTime(tokenBucket *bucket, double new_rate, double max_burst_time_secs);
+
 /* Attempt to consume tokens. Returns true if tokens were deducted.
  * force_consume=false: only deducts if enough tokens are available.
  * force_consume=true: always deducts (may drive count negative). */

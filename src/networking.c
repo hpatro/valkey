@@ -28,6 +28,7 @@
  */
 
 #include "server.h"
+#include "throttle_large_reply.h"
 #include "cluster.h"
 #include "cluster_slot_stats.h"
 #include "cluster_migrateslots.h"
@@ -591,6 +592,15 @@ static inline unsigned long long *clientGetReplyBytesPtr(client *c) {
  * Low level functions to add more data to output buffers.
  * -------------------------------------------------------------------------- */
 
+/* Whether bytes of replies sent by reference (copy avoidance) are counted in
+ * c->net_output_bytes_curr_cmd on the main thread. Both COMMANDLOG large-reply and
+ * the large reply guard read that counter. A payload header records the choice made
+ * when the reply was added, so the IO thread knows whether cluster slot stats were
+ * already counted for it. */
+static inline int replyBytesTrackingEnabled(void) {
+    return server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1 || throttleLargeReply_enabled();
+}
+
 /* Updates an existing header, if possible; otherwise inserts a new one
  * Returns the length of data that can be added to the reply buffer (i.e. min(available, requested)) */
 static size_t upsertPayloadHeader(char *buf,
@@ -655,7 +665,7 @@ static size_t _addReplyPayloadToBuffer(client *c, const void *payload, size_t le
     size_t available = c->buf_usable_size - c->bufpos;
     size_t reply_len = min(available, len);
     if (c->flag.buf_encoded) {
-        int track_bytes = (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1);
+        int track_bytes = replyBytesTrackingEnabled();
         reply_len = upsertPayloadHeader(c->buf, &c->bufpos, &c->last_header, payload_type, len, c->slot, track_bytes, available);
     }
     if (!reply_len) return 0;
@@ -706,7 +716,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         size_t copy = avail >= len ? len : avail;
 
         if (tail->flag.buf_encoded) {
-            int track_bytes = (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1);
+            int track_bytes = replyBytesTrackingEnabled();
             copy = upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, c->slot, track_bytes, avail);
         } else if (encoded) {
             /* If encoded buffer is required but tail is unencoded then pretend nothing can be added to it
@@ -735,7 +745,7 @@ static void _addReplyPayloadToList(client *c, list *reply_list, const char *payl
         tail->flag.buf_encoded = encoded;
         tail->last_header = NULL;
         if (tail->flag.buf_encoded) {
-            int track_bytes = (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1);
+            int track_bytes = replyBytesTrackingEnabled();
             upsertPayloadHeader(tail->buf, &tail->used, &tail->last_header, payload_type, len, c->slot, track_bytes, tail->size);
         }
         memcpy(tail->buf + tail->used, payload, len);
@@ -1543,7 +1553,7 @@ void addReplyBulk(client *c, robj *obj) {
     if (tryAvoidBulkStrCopyToReply(c, obj) == C_OK) {
         /* If copy avoidance allowed, then we explicitly maintain net_output_bytes_curr_cmd.
          * We determine per-reply if tracking is enabled by checking the config in the main thread. */
-        if (server.commandlog[COMMANDLOG_TYPE_LARGE_REPLY].threshold != -1) {
+        if (replyBytesTrackingEnabled()) {
             serverAssert(obj->encoding == OBJ_ENCODING_RAW);
             size_t str_len = sdslen(objectGetVal(obj));
             uint32_t num_len = digits10(str_len);
@@ -1807,8 +1817,19 @@ void AddReplyFromClient(client *dst, client *src) {
      * checks in it. */
     if (dst->flag.close_after_reply) return;
 
-    /* Concatenate the reply list into the dest */
-    if (listLength(src->reply)) listJoin(dst->reply, src->reply);
+    /* Concatenate the reply list into the dest. The static buffer above was counted in
+     * dst->net_output_bytes_curr_cmd by addReplyProto(); count the joined blocks too, so
+     * COMMANDLOG large-reply and the large reply guard see the whole reply. */
+    if (listLength(src->reply)) {
+        listIter li;
+        listNode *ln;
+        listRewind(src->reply, &li);
+        while ((ln = listNext(&li)) != NULL) {
+            clientReplyBlock *block = listNodeValue(ln);
+            dst->net_output_bytes_curr_cmd += block->used;
+        }
+        listJoin(dst->reply, src->reply);
+    }
     dst->reply_bytes += src->reply_bytes;
     src->reply_bytes = 0;
     src->bufpos = 0;
@@ -3830,6 +3851,9 @@ void resetClient(client *c) {
     c->flag.buffered_reply = 0;
     c->flag.keyspace_notified = 0;
     c->flag.throttle_checked = 0;
+    /* The large reply guard charges here, where the command's reply counter is cleared. */
+    if (c->flag.large_reply_ran) throttleLargeReply_commandDone(c);
+    c->flag.large_reply_dry_counted = 0;
     c->net_output_bytes_curr_cmd = 0;
 
     /* Make sure the duration has been recorded to some command. */
@@ -5034,6 +5058,7 @@ sds catClientInfoString(sds s, client *client, int hide_user_data) {
 
     p = capa;
     if (client->capa & CLIENT_CAPA_REDIRECT) *p++ = 'r';
+    if (client->capa & CLIENT_CAPA_THROTTLE) *p++ = 't';
     *p = '\0';
 
     /* Compute the total memory consumed by this client. */
@@ -5515,6 +5540,7 @@ static int validateClientCapaFilter(sds capa) {
         const char capability = capa[i];
         switch (capability) {
         case 'r':
+        case 't':
             /* Valid capability, do nothing. */
             break;
         default:
@@ -5633,6 +5659,9 @@ static int clientMatchesCapaFilter(client *c, sds capa_filter) {
         case 'r': /* client supports redirection */
             if (!(c->capa & CLIENT_CAPA_REDIRECT)) return 0;
             break;
+        case 't': /* client prefers -THROTTLED to being delayed */
+            if (!(c->capa & CLIENT_CAPA_THROTTLE)) return 0;
+            break;
         default:
             /* Invalid capa, return false */
             return 0;
@@ -5747,6 +5776,8 @@ void clientHelpCommand(client *c) {
         "    The client claims its some capability options. Options are:",
         "    * REDIRECT",
         "      The client can handle redirection (standalone failover and keyless commands on replicas).",
+        "    * THROTTLE",
+        "      The client gets a -THROTTLED error instead of being delayed by the large reply guard.",
         "GETREDIR",
         "    Return the client ID we are redirecting to when tracking is enabled.",
         "GETNAME",
@@ -6352,6 +6383,8 @@ void clientCapaCommand(client *c) {
     for (int i = 2; i < c->argc; i++) {
         if (!strcasecmp(objectGetVal(c->argv[i]), "redirect")) {
             c->capa |= CLIENT_CAPA_REDIRECT;
+        } else if (!strcasecmp(objectGetVal(c->argv[i]), "throttle")) {
+            c->capa |= CLIENT_CAPA_THROTTLE;
         }
     }
     addReply(c, shared.ok);

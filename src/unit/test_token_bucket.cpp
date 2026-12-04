@@ -179,3 +179,41 @@ TEST_F(TokenBucketTest, SetRateSettlesElapsedAtOldRate) {
 
     tokenBucket_free(b);
 }
+
+TEST_F(TokenBucketTest, SetBurstTimeGrowsCapacityAndDebtBound) {
+    /* 100 tokens/sec with a 1s burst: bucket size = 100*1+2 = 102. */
+    tokenBucket_setBurstTime(bucket, 1.0);
+    EXPECT_DOUBLE_EQ(tokenBucket_msUntilAvailable(bucket, 12.0), 0.0); /* still holds the old 12 */
+    EXPECT_DOUBLE_EQ(tokenBucket_msUntilAvailable(bucket, 13.0), 10.0);
+
+    fakeMonotimeUs += 1000000; /* refill to the new capacity */
+    EXPECT_DOUBLE_EQ(tokenBucket_msUntilAvailable(bucket, 102.0), 0.0);
+    EXPECT_DOUBLE_EQ(tokenBucket_msUntilAvailable(bucket, 103.0), 10.0);
+
+    /* Debt is bounded by the new size too: -102, so 1 token is 103 tokens away. */
+    EXPECT_TRUE(tokenBucket_tryConsume(bucket, 1000.0, true));
+    EXPECT_DOUBLE_EQ(tokenBucket_msUntilAvailable(bucket, 1.0), 1030.0);
+}
+
+TEST_F(TokenBucketTest, SetBurstTimeShrinkClampsTokensAndDebt) {
+    tokenBucket_setBurstTime(bucket, 1.0);
+    fakeMonotimeUs += 1000000; /* 102 tokens */
+    tokenBucket_setBurstTime(bucket, 0.1);
+    /* Clamped back to 12. */
+    EXPECT_DOUBLE_EQ(tokenBucket_msUntilAvailable(bucket, 12.0), 0.0);
+    EXPECT_DOUBLE_EQ(tokenBucket_msUntilAvailable(bucket, 13.0), 10.0);
+
+    /* 12 - 100 = -88, bounded at -12. */
+    EXPECT_TRUE(tokenBucket_tryConsume(bucket, 100.0, true));
+    EXPECT_DOUBLE_EQ(tokenBucket_msUntilAvailable(bucket, 1.0), 130.0);
+}
+
+TEST_F(TokenBucketTest, SetRateAndBurstTimeKeepsDebt) {
+    /* 100 tokens/sec, 1s burst: size 102, charged to -102. Raising the rate to 1000/sec with a
+     * 0.1s burst keeps the size at 102, so the debt must stay -102. Setting the burst first,
+     * at the old rate, would clamp it to -12. */
+    tokenBucket_setBurstTime(bucket, 1.0);
+    EXPECT_TRUE(tokenBucket_tryConsume(bucket, 1000.0, true));
+    tokenBucket_setRateAndBurstTime(bucket, 1000.0, 0.1);
+    EXPECT_DOUBLE_EQ(tokenBucket_msUntilAvailable(bucket, 1.0), 103.0);
+}

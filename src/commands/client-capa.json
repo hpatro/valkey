@@ -7,6 +7,12 @@
         "arity": -3,
         "container": "CLIENT",
         "function": "clientCapaCommand",
+        "history": [
+            [
+                "9.3.0",
+                "Added the `throttle` capability."
+            ]
+        ],
         "command_flags": [
             "ALLOW_BUSY",
             "NOSCRIPT",

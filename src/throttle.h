@@ -22,6 +22,7 @@
 
 #include "sds.h"
 #include <stdbool.h>
+#include <limits.h>
 typedef struct client client;
 typedef struct throttler throttler;
 
@@ -47,9 +48,10 @@ typedef bool throttleCriteriaProc(client *c, void *priv_data);
 typedef struct {
     int num_clients_throttled;        /* the backlog of currently throttled (queued) clients */
     long long num_commands_throttled; /* total number of commands throttled through this metrics group */
+    long long num_commands_rejected;  /* total number of commands rejected through this metrics group */
     double ops_per_sec;               /* the current throttling rate (summed across related throttlers) */
     double incoming_tps;              /* average incoming TPS over a 5-second rolling window */
-    long oldest_client_delay_us;      /* delay in microseconds for the oldest throttled client */
+    long long oldest_client_delay_us; /* delay in microseconds for the oldest throttled client */
 } throttleMetrics;
 
 /* Initialize the throttling framework. Must be called once at startup before any
@@ -97,6 +99,57 @@ void throttle_setRate(throttler *t, double ops_per_sec);
  *    2.  Prefer a small constant step, as a constant multiplicative step already tapers in
  *        absolute terms as the rate nears the target. */
 double throttle_adjustRate(throttler *t, double multiplier);
+
+/* Optional rejection. A throttleShouldRejectProc decides whether a client that would be
+ * queued gets its command rejected instead. A throttleRejectProc adds the error reply,
+ * using rejectCommandSds() or one of its variants. ms_until_available estimates when
+ * the throttler admits clients again, for a retry hint. */
+typedef bool throttleShouldRejectProc(client *c, void *priv_data);
+typedef void throttleRejectProc(client *c, double ms_until_available, void *priv_data);
+
+/* Enable rejection for a throttler. Clients for which should_reject (may be NULL) returns
+ * true are rejected instead of queued, but only when no token is available: while tokens
+ * remain they run at once, ahead of any queued clients. If max_wait_ms > 0, queued clients
+ * that have waited longer than that, while still no token is available, are rejected by the
+ * release timer. A rejected command does not run and does not consume tokens. Passing
+ * reject = NULL disables rejection.
+ *
+ * The reject proc may run module event handlers. They must not free the throttler while it
+ * runs; the framework protects the client and defers freeing a deregistered throttler. */
+void throttle_setRejection(throttler *t,
+                           throttleShouldRejectProc *should_reject,
+                           throttleRejectProc *reject,
+                           long long max_wait_ms);
+
+/* Largest max_wait_ms accepted by throttle_setRejection(). */
+#define THROTTLE_MAX_WAIT_MS_LIMIT (LLONG_MAX / 1000)
+
+/* Release at most one queued client per timer firing. While tokens remain, the timer fires
+ * again in the next event loop iteration, after the released client's command has run.
+ * Use with throttle_charge(): the queue is released by the actual cost of each command,
+ * instead of every queued client running back to back on credit charged only afterwards. */
+void throttle_setSerialRelease(throttler *t, bool serial);
+
+/* Override the burst time for the given throttler (default TOKENS_BURST_RATE_SEC).
+ * The bucket holds rate x secs tokens after idle time, and force-consumed debt
+ * is bounded by the same amount, so this also bounds the longest wait one charge
+ * can cause. */
+void throttle_setBurstTime(throttler *t, double secs);
+
+/* Set the rate (as throttle_setRate()) and the burst time (as throttle_setBurstTime())
+ * together, so that outstanding debt and saved tokens are clamped only to the final
+ * bucket size. */
+void throttle_setRateAndBurstTime(throttler *t, double ops_per_sec, double secs);
+
+/* Charge tokens for work that has already been done, such as reply bytes known only
+ * after a command ran. The bucket may go negative (bounded by the burst size); clients
+ * that match the throttler are then queued until the debt is repaid. */
+void throttle_charge(throttler *t, double tokens);
+
+/* Returns true if a client matching this throttler would be queued right now:
+ * other clients are already queued, or the bucket holds less than one token.
+ * Nothing is consumed. */
+bool throttle_wouldThrottle(throttler *t);
 
 /* Removes the client from the throttle queue. */
 void throttle_removeClient(client *c);

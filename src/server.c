@@ -56,6 +56,7 @@
 #include "scripting_engine.h"
 #include "throttle.h"
 #include "throttle_repl.h"
+#include "throttle_large_reply.h"
 #include "util.h"
 #include "forkless.h"
 
@@ -3300,6 +3301,7 @@ void initServer(void) {
     commandlogInit();
     latencyMonitorInit();
     throttle_init();
+    throttleLargeReply_init();
     initSharedQueryBuf();
     bgIteration_init();
 
@@ -4537,6 +4539,11 @@ void afterCommand(client *c) {
     }
 
     clusterSlotStatsAddNetworkBytesOutForUserClient(c);
+
+    /* Mark top-level commands for the large reply guard, which charges them at resetClient().
+     * A re-executed blocked command was marked when it first ran. */
+    if (throttleLargeReply_enabled() && server.execution_nesting == 0 && !c->flag.reexecuting_command)
+        throttleLargeReply_afterCommand(c);
 }
 
 /* Check if c->cmd exists, fills `err` with details in case it doesn't.
@@ -4659,6 +4666,7 @@ int processCommand(client *c) {
      * executing further up the stack. Callers must go through processCommandAndResetClient(). */
     debugServerAssert(c->flag.processing_command);
     serverAssert(!c->flag.blocked && !c->flag.unblocked);
+    throttleLargeReply_commandStart(c);
 
     if (!scriptIsTimedOut()) {
         /* Both EXEC and scripts call call() directly so there should be
@@ -7219,6 +7227,7 @@ sds genValkeyInfoString(dict *section_dict, int all_sections, int everything) {
         info = sdscat(info, "# Throttling\r\n");
         info = throttle_sdscatInfoMetrics(info);
         info = throttleRepl_sdscatInfoMetrics(info);
+        info = throttleLargeReply_sdscatInfoMetrics(info);
     }
 
     /* Get info from modules.

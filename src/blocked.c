@@ -715,6 +715,10 @@ void blockClientForReplicaAck(client *c, mstime_t timeout, long long offset, int
  * requesting to avoid processing clients commands which will be processed later
  * when the it is ready to accept them. */
 void blockPostponeClient(client *c) {
+    /* A postponed command is processed again later; check its throttling again then. A client
+     * released by a throttler and then paused would otherwise run without a fresh check, and
+     * all such clients would run back to back when the pause ends. */
+    c->flag.throttle_checked = 0;
     initClientBlockingState(c);
     c->bstate->timeout = 0;
     blockClient(c, BLOCKED_POSTPONE);

@@ -350,6 +350,7 @@ extern int configOOMScoreAdjValuesDefaults[CONFIG_OOM_COUNT];
 
 /* Client capabilities */
 #define CLIENT_CAPA_REDIRECT (1 << 0) /* Indicate that the client can handle redirection */
+#define CLIENT_CAPA_THROTTLE (1 << 1) /* Indicate that the client prefers -THROTTLED to being delayed */
 
 /* Client block type (btype field in client structure)
  * if CLIENT_BLOCKED flag is set. */
@@ -1290,6 +1291,9 @@ typedef struct ClientFlags {
     uint64_t throttled : 1;                /* Currently queued in a throttler */
     uint64_t throttle_checked : 1;         /* Already passed throttle check for this command */
     uint64_t throttle_multi : 1;           /* Matches multiple throttlers */
+    uint64_t large_reader : 1;             /* Last command's reply was charged by the large reply guard */
+    uint64_t large_reply_ran : 1;          /* Command ran with the large reply guard on; charged at resetClient() */
+    uint64_t large_reply_dry_counted : 1;  /* Command already counted by the large reply guard's dry-run */
     uint64_t priority_source : 1;          /* Client connection originated from priority-subnets */
     uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
                                             * main thread. The save thread only reads it */
@@ -1496,6 +1500,7 @@ typedef struct client {
     unsigned long long net_output_bytes;          /* Total network output bytes sent to this client. */
     unsigned long long commands_processed;        /* Total count of commands this client executed. */
     unsigned long long net_output_bytes_curr_cmd; /* Total network output bytes sent to this client, by the current command. */
+    unsigned long long large_reply_bytes_start;   /* net_output_bytes_curr_cmd when the command started (large reply guard). */
     _Atomic(size_t) io_tracked_reply_len;         /* Total size of BULK_STR_REF replies tracked by I/O threads. */
     size_t buf_peak;                              /* Peak used size of buffer in last 5 sec interval. */
     int nwritten;                                 /* Number of bytes of the last write. */
@@ -3720,6 +3725,7 @@ void unprepareCommand(client *c);
 int processCommand(client *c);
 int processPendingCommandAndInputBuffer(client *c);
 int processCommandAndResetClient(client *c);
+void commandProcessed(client *c);
 void setupSignalHandlers(void);
 #ifdef USE_LIBBACKTRACE
 void initLibbacktraceFrameState(void);

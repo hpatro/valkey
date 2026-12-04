@@ -65,6 +65,19 @@ void tokenBucket_setRate(tokenBucket *bucket, double new_rate) {
     trimTokenBucket(bucket);
 }
 
+void tokenBucket_setBurstTime(tokenBucket *bucket, double max_burst_time_secs) {
+    replenishTokenBucket(bucket);
+    bucket->max_burst_time_secs = max_burst_time_secs;
+    trimTokenBucket(bucket);
+}
+
+void tokenBucket_setRateAndBurstTime(tokenBucket *bucket, double new_rate, double max_burst_time_secs) {
+    replenishTokenBucket(bucket);
+    bucket->tokens_per_sec = new_rate;
+    bucket->max_burst_time_secs = max_burst_time_secs;
+    trimTokenBucket(bucket);
+}
+
 bool tokenBucket_tryConsume(tokenBucket *bucket, double tokens, bool force_consume) {
     replenishTokenBucket(bucket);
     if (!force_consume && bucket->token_count < tokens) return false;

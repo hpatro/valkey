@@ -40,6 +40,8 @@
 #include "eval.h"
 #include "lrulfu.h"
 #include "throttle_repl.h"
+#include "throttle.h"
+#include "throttle_large_reply.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -130,6 +132,12 @@ configEnum tls_client_auth_user_enum[] = {
     {"CN", TLS_CLIENT_FIELD_CN},
     {"URI", TLS_CLIENT_FIELD_URI},
     {"off", TLS_CLIENT_FIELD_OFF},
+    {NULL, 0}};
+
+configEnum large_reply_guard_enum[] = {
+    {"no", LARGE_REPLY_GUARD_NO},
+    {"dry-run", LARGE_REPLY_GUARD_DRY_RUN},
+    {"yes", LARGE_REPLY_GUARD_YES},
     {NULL, 0}};
 
 configEnum oom_score_adj_enum[] = {
@@ -3556,6 +3564,7 @@ standardConfig static_configs[] = {
     createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, NULL),
     createEnumConfig("appendfsync", NULL, MODIFIABLE_CONFIG, aof_fsync_enum, server.aof_fsync, AOF_FSYNC_EVERYSEC, NULL, updateAppendFsync),
     createEnumConfig("oom-score-adj", NULL, MODIFIABLE_CONFIG, oom_score_adj_enum, server.oom_score_adj, OOM_SCORE_ADJ_NO, NULL, updateOOMScoreAdj),
+    createEnumConfig("large-reply-guard", NULL, MODIFIABLE_CONFIG, large_reply_guard_enum, throttleLargeReply_config.mode, LARGE_REPLY_GUARD_NO, NULL, throttleLargeReply_applyConfig),
     createEnumConfig("acl-pubsub-default", NULL, MODIFIABLE_CONFIG, acl_pubsub_default_enum, server.acl_pubsub_default, 0, NULL, NULL),
     createEnumConfig("enable-protected-configs", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_protected_configs, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
     createEnumConfig("enable-debug-command", NULL, IMMUTABLE_CONFIG, protected_action_enum, server.enable_debug_cmd, PROTECTED_ACTION_ALLOWED_NO, NULL, NULL),
@@ -3681,6 +3690,10 @@ standardConfig static_configs[] = {
     createSizeTConfig("hll-sparse-max-bytes", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.hll_sparse_max_bytes, 3000, MEMORY_CONFIG, NULL, NULL),
     createSizeTConfig("tracking-table-max-keys", NULL, MODIFIABLE_CONFIG, 0, LONG_MAX, server.tracking_table_max_keys, 1000000, INTEGER_CONFIG, NULL, NULL),                                      /* Default: 1 million keys max. */
     createSizeTConfig("client-query-buffer-limit", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, 1024 * 1024, LONG_MAX, server.client_max_querybuf_len, 1024 * 1024 * 1024, MEMORY_CONFIG, NULL, NULL), /* Default: 1GB max query buffer. */
+    createLongLongConfig("large-reply-guard-threshold", NULL, MODIFIABLE_CONFIG, LARGE_REPLY_GUARD_MIN_THRESHOLD, LLONG_MAX, throttleLargeReply_config.threshold, 1024 * 1024, MEMORY_CONFIG, NULL, NULL),
+    createLongLongConfig("large-reply-guard-bytes-per-sec", NULL, MODIFIABLE_CONFIG, LARGE_REPLY_GUARD_MIN_BYTES_PER_SEC, LARGE_REPLY_GUARD_MAX_BYTES_PER_SEC, throttleLargeReply_config.bytes_per_sec, 100000000, MEMORY_CONFIG, NULL, throttleLargeReply_applyConfig),
+    createLongLongConfig("large-reply-guard-burst", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, throttleLargeReply_config.burst, 0, MEMORY_CONFIG, NULL, throttleLargeReply_applyConfig),
+    createLongLongConfig("large-reply-guard-max-wait-ms", NULL, MODIFIABLE_CONFIG, 0, THROTTLE_MAX_WAIT_MS_LIMIT, throttleLargeReply_config.max_wait_ms, 0, INTEGER_CONFIG, NULL, throttleLargeReply_applyConfig),
     createSSizeTConfig("maxmemory-clients", NULL, MODIFIABLE_CONFIG, -100, SSIZE_MAX, server.maxmemory_clients, 0, MEMORY_CONFIG | PERCENT_CONFIG, NULL, applyClientMaxMemoryUsage),
     createSSizeTConfig("maxmemory-scripts", NULL, MODIFIABLE_CONFIG, -100, SSIZE_MAX, server.maxmemory_scripts, 0, MEMORY_CONFIG | PERCENT_CONFIG, NULL, updateMaxmemoryScripts),
     createSSizeTConfig("slot-migration-max-failover-repl-bytes", NULL, MODIFIABLE_CONFIG, -1, SSIZE_MAX, server.slot_migration_max_failover_repl_bytes, 0, MEMORY_CONFIG | SIGNED_MEMORY_CONFIG, NULL, NULL),

@@ -646,6 +646,7 @@ ENGINE_SERVER_OBJ = \
     throttle_token_bucket.o \
     stat_calc.o \
     throttle_repl.o \
+    throttle_large_reply.o \
     throttle.o
 ENGINE_SERVER_OBJ+=$(ENGINE_TRACE_OBJ)
 ENGINE_CLI_NAME=$(ENGINE_NAME)-cli$(PROG_SUFFIX)

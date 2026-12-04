@@ -20,6 +20,30 @@ static bool fakeWriteCriteria(client *c, void *priv_data) {
     UNUSED(priv_data);
     return c->cmd && (c->cmd->flags & CMD_WRITE);
 }
+
+static int fakeRejectCount;
+static double fakeRejectLastMs;
+static bool fakeShouldRejectResult;
+
+static bool fakeShouldReject(client *c, void *priv_data) {
+    UNUSED(c);
+    UNUSED(priv_data);
+    return fakeShouldRejectResult;
+}
+
+static throttler *fakeRejectDeregisters; /* if set, the reject proc deregisters this throttler */
+
+static void fakeReject(client *c, double ms_until_available, void *priv_data) {
+    UNUSED(c);
+    UNUSED(priv_data);
+    fakeRejectCount++;
+    fakeRejectLastMs = ms_until_available;
+    if (fakeRejectDeregisters) {
+        throttler *t = fakeRejectDeregisters;
+        fakeRejectDeregisters = NULL;
+        throttle_deregister(t);
+    }
+}
 }
 
 static monotime fakeMonotimeUs;
@@ -67,6 +91,10 @@ class ThrottleTest : public ::testing::Test {
 
     void SetUp() override {
         fakeMonotimeUs = 100;
+        fakeRejectCount = 0;
+        fakeRejectLastMs = 0;
+        fakeShouldRejectResult = true;
+        fakeRejectDeregisters = NULL;
         get_cmd = {0};
         get_cmd.fullname = (sds) "get";
         get_cmd.proc = getCommand;
@@ -761,6 +789,346 @@ TEST_F(ThrottleTest, rethrottledClientKeepsTransportReadsPostponed) {
     freeFakeClient(c);
 }
 
+/* ---- throttle_charge / throttle_setBurstTime / throttle_wouldThrottle tests ---- */
+
+TEST_F(ThrottleTest, chargeCreatesDebtThatQueuesUntilRepaid) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRate(t, 100.0);    /* bucket size 2 + 100*0.1 = 12, full */
+    throttle_setBurstTime(t, 1.0); /* bucket size 102, still holds 12 */
+    EXPECT_FALSE(throttle_wouldThrottle(t));
+
+    throttle_charge(t, 112.0); /* 12 - 112 = -100 */
+    EXPECT_TRUE(throttle_wouldThrottle(t));
+
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+    EXPECT_TRUE(clientIsThrottled(c));
+
+    /* After 0.5s the bucket is still at -50: the timer keeps the client queued. */
+    fakeMonotimeUs += 500000;
+    EXPECT_CALL(mock, queueClientForReprocessing(_)).Times(0);
+    EXPECT_NE(timeProc(server.el, 1, clientData), AE_NOMORE);
+    EXPECT_TRUE(clientIsThrottled(c));
+
+    /* At 1.02s the debt is repaid (+2 tokens) and the client is released. */
+    fakeMonotimeUs += 520000;
+    EXPECT_CALL(mock, queueClientForReprocessing(c)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+    EXPECT_FALSE(clientIsThrottled(c));
+    EXPECT_FALSE(throttle_wouldThrottle(t)); /* 1 token left */
+    verifyThrottler("fake_throttler", 0, 1);
+
+    throttle_deregister(t);
+    freeFakeClient(c);
+}
+
+TEST_F(ThrottleTest, chargeDebtIsBoundedByBurst) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRate(t, 100.0);
+    throttle_setBurstTime(t, 0.5); /* bucket size 52 */
+
+    throttle_charge(t, 1000000.0); /* bounded at -52 */
+    fakeMonotimeUs += 500000;      /* -2 */
+    EXPECT_TRUE(throttle_wouldThrottle(t));
+    fakeMonotimeUs += 100000; /* +8 */
+    EXPECT_FALSE(throttle_wouldThrottle(t));
+
+    throttle_deregister(t);
+}
+
+TEST_F(ThrottleTest, wouldThrottleWhileClientsAreQueued) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRate(t, 0.0);
+
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+
+    /* Tokens are available again, but a queued client goes first. */
+    throttle_setRate(t, 100.0);
+    fakeMonotimeUs += 1000000;
+    EXPECT_TRUE(throttle_wouldThrottle(t));
+
+    EXPECT_CALL(mock, queueClientForReprocessing(c)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+    EXPECT_FALSE(throttle_wouldThrottle(t));
+
+    throttle_deregister(t);
+    freeFakeClient(c);
+}
+
+TEST_F(ThrottleTest, serialReleaseReleasesOneClientPerTimerCall) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setSerialRelease(t, true);
+    throttle_setRate(t, 0.0);
+
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    client *c1 = createFakeClient(1, true);
+    client *c2 = createFakeClient(2, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c1));
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c2));
+
+    /* Plenty of tokens, but only one client per call. The timer asks to fire again
+     * right away (0 ms), in the next event loop iteration. */
+    throttle_setRate(t, THROTTLE_UNLIMITED_RATE);
+    fakeMonotimeUs += 1000000;
+    EXPECT_CALL(mock, queueClientForReprocessing(c1)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), 0);
+    EXPECT_FALSE(clientIsThrottled(c1));
+    EXPECT_TRUE(clientIsThrottled(c2));
+
+    EXPECT_CALL(mock, queueClientForReprocessing(c2)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+    EXPECT_FALSE(clientIsThrottled(c2));
+
+    throttle_deregister(t);
+    freeFakeClient(c1);
+    freeFakeClient(c2);
+}
+
+TEST_F(ThrottleTest, serialReleaseDrainsAtOnceAfterDeregister) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setSerialRelease(t, true);
+    throttle_setRate(t, 0.0);
+
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    client *c1 = createFakeClient(1, true);
+    client *c2 = createFakeClient(2, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c1));
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c2));
+
+    /* Deregistering drains the queue at an unlimited rate, all in one call. */
+    throttle_deregister(t);
+    fakeMonotimeUs += 1000000;
+    EXPECT_CALL(mock, queueClientForReprocessing(_)).Times(2);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+    EXPECT_FALSE(clientIsThrottled(c1));
+    EXPECT_FALSE(clientIsThrottled(c2));
+
+    freeFakeClient(c1);
+    freeFakeClient(c2);
+}
+
+TEST_F(ThrottleTest, rejectInsteadOfQueueing) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRejection(t, fakeShouldReject, fakeReject, 0);
+    throttle_setRate(t, 100.0);
+    throttle_charge(t, 62.0); /* 12 - 62, bounded at -12: one token is 130 ms away */
+
+    /* The command is rejected right away: not queued, no timer. */
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _)).Times(0);
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+    EXPECT_FALSE(clientIsThrottled(c));
+    EXPECT_EQ(fakeRejectCount, 1);
+    EXPECT_DOUBLE_EQ(fakeRejectLastMs, 130.0);
+
+    throttleMetrics m;
+    throttle_getMetrics("fake_throttler", &m);
+    EXPECT_EQ(m.num_commands_rejected, 1);
+    EXPECT_EQ(m.num_commands_throttled, 0);
+
+    throttle_deregister(t);
+    freeFakeClient(c);
+}
+
+TEST_F(ThrottleTest, rejectionDeclinedQueuesAsUsual) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    fakeShouldRejectResult = false;
+    throttle_setRejection(t, fakeShouldReject, fakeReject, 0);
+    throttle_setRate(t, 0.0);
+
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+    EXPECT_TRUE(clientIsThrottled(c));
+    EXPECT_EQ(fakeRejectCount, 0);
+
+    throttle_setRate(t, THROTTLE_UNLIMITED_RATE);
+    fakeMonotimeUs += 1000000;
+    EXPECT_CALL(mock, queueClientForReprocessing(c)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+
+    throttle_deregister(t);
+    freeFakeClient(c);
+}
+
+TEST_F(ThrottleTest, maxWaitRejectsQueuedClient) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRejection(t, NULL, fakeReject, 30);
+    throttle_setRate(t, 0.0);
+
+    /* The timer is set for the client's maximum wait, not the 100 ms default. */
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, 30, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+    EXPECT_TRUE(clientIsThrottled(c));
+
+    /* Not yet expired: still queued, timer rearmed for the remaining 10 ms. */
+    fakeMonotimeUs += 20000;
+    EXPECT_EQ(timeProc(server.el, 1, clientData), 10);
+    EXPECT_TRUE(clientIsThrottled(c));
+    EXPECT_EQ(fakeRejectCount, 0);
+
+    /* Expired: rejected, finished like a rejected command, and resumed. */
+    fakeMonotimeUs += 15000;
+    EXPECT_CALL(mock, protectClient(c)).Times(1);
+    EXPECT_CALL(mock, commandProcessed(c)).Times(1);
+    EXPECT_CALL(mock, queueClientForReprocessing(c)).Times(1);
+    EXPECT_CALL(mock, unprotectClient(c)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+    EXPECT_FALSE(clientIsThrottled(c));
+    EXPECT_EQ(fakeRejectCount, 1);
+
+    throttleMetrics m;
+    throttle_getMetrics("fake_throttler", &m);
+    EXPECT_EQ(m.num_commands_rejected, 1);
+    EXPECT_EQ(m.num_clients_throttled, 0);
+
+    throttle_deregister(t);
+    freeFakeClient(c);
+}
+
+TEST_F(ThrottleTest, rejectionPreferringClientRunsAheadOfQueueWhenTokensRemain) {
+    /* A client that prefers an error is never queued, so it must not be rejected just because
+     * others are queued while tokens are available. */
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRejection(t, fakeShouldReject, fakeReject, 0);
+    throttle_setRate(t, 0.0);
+
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    fakeShouldRejectResult = false;
+    client *queued = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(queued));
+    EXPECT_TRUE(clientIsThrottled(queued));
+
+    throttle_setRate(t, 100.0);
+    fakeMonotimeUs += 1000000; /* tokens available, queue not yet drained */
+    fakeShouldRejectResult = true;
+    client *c = createFakeClient(2, true);
+    EXPECT_FALSE(throttle_throttleClientIfNeeded(c));
+    EXPECT_FALSE(clientIsThrottled(c));
+    EXPECT_EQ(fakeRejectCount, 0);
+
+    EXPECT_CALL(mock, queueClientForReprocessing(queued)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+    throttle_deregister(t);
+    freeFakeClient(queued);
+    freeFakeClient(c);
+}
+
+TEST_F(ThrottleTest, maxWaitReleasesInsteadOfRejectingWhenTokensAreAvailable) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRejection(t, NULL, fakeReject, 30);
+    throttle_setRate(t, 0.0);
+
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+
+    /* Past its maximum wait, but a token is available: released, not rejected. */
+    throttle_setRate(t, 100.0);
+    fakeMonotimeUs += 40000;
+    EXPECT_CALL(mock, commandProcessed(_)).Times(0);
+    EXPECT_CALL(mock, queueClientForReprocessing(c)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+    EXPECT_FALSE(clientIsThrottled(c));
+    EXPECT_EQ(fakeRejectCount, 0);
+
+    throttle_deregister(t);
+    freeFakeClient(c);
+}
+
+TEST_F(ThrottleTest, strictestThrottlerIsTheOneThatAdmitsLast) {
+    /* Rates in different units are not comparable: the throttler whose next token is
+     * furthest away is the strictest, even with a much higher rate. */
+    throttler *ops = throttle_register(fakeWriteCriteria, NULL, "ops");
+    throttler *bytes = throttle_register(fakeWriteCriteria, NULL, "bytes");
+    throttle_setRate(ops, 5.0);         /* low rate, but holds a token */
+    throttle_setRate(bytes, 1000000.0); /* high rate, but in debt */
+    throttle_charge(bytes, 200000.0);
+
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+    verifyThrottler("bytes", 1, 1);
+    verifyThrottler("ops", 0, 0);
+
+    throttle_deregister(ops);
+    throttle_deregister(bytes); /* drains c through the timer */
+    fakeMonotimeUs += 1000000;
+    EXPECT_CALL(mock, queueClientForReprocessing(c)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+    freeFakeClient(c);
+}
+
+TEST_F(ThrottleTest, deregisterFromRejectProcAtAdmission) {
+    /* A module event handler run by the reject proc may deregister the throttler. */
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRejection(t, fakeShouldReject, fakeReject, 0);
+    throttle_setRate(t, 0.0);
+    fakeRejectDeregisters = t;
+
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+    EXPECT_EQ(fakeRejectCount, 1);
+    EXPECT_EQ(fakeRejectDeregisters, nullptr);
+    freeFakeClient(c);
+}
+
+TEST_F(ThrottleTest, deregisterFromRejectProcInTimerIsDeferred) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
+    throttle_setRejection(t, NULL, fakeReject, 30);
+    throttle_setRate(t, 0.0);
+
+    aeTimeProc *timeProc = NULL;
+    void *clientData = NULL;
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
+        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    client *c = createFakeClient(1, true);
+    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
+
+    /* The only queued client is rejected and the handler deregisters the throttler. It is
+     * freed when the timer returns, not under it. */
+    fakeRejectDeregisters = t;
+    fakeMonotimeUs += 40000;
+    EXPECT_CALL(mock, protectClient(c)).Times(1);
+    EXPECT_CALL(mock, commandProcessed(c)).Times(1);
+    EXPECT_CALL(mock, queueClientForReprocessing(c)).Times(1);
+    EXPECT_CALL(mock, unprotectClient(c)).Times(1);
+    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
+    EXPECT_EQ(fakeRejectCount, 1);
+    freeFakeClient(c);
+}
+
 /* ---- Death tests ---- */
 
 TEST_F(ThrottleDeathTest, deregisterThrottlerFail) {
@@ -777,5 +1145,17 @@ TEST_F(ThrottleDeathTest, setRateNegativeAsserts) {
 TEST_F(ThrottleDeathTest, adjustRateOutOfRangeAsserts) {
     throttler *t = throttle_register(fakeWriteCriteria, NULL, "bad_mult");
     EXPECT_DEATH(throttle_adjustRate(t, 3.5), ""); /* multiplier must be <= 3.0 */
+    throttle_deregister(t);
+}
+
+TEST_F(ThrottleDeathTest, chargeNegativeAsserts) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "neg_charge");
+    EXPECT_DEATH(throttle_charge(t, -1.0), "");
+    throttle_deregister(t);
+}
+
+TEST_F(ThrottleDeathTest, setRejectionMaxWaitTooLargeAsserts) {
+    throttler *t = throttle_register(fakeWriteCriteria, NULL, "big_wait");
+    EXPECT_DEATH(throttle_setRejection(t, NULL, fakeReject, THROTTLE_MAX_WAIT_MS_LIMIT + 1), "");
     throttle_deregister(t);
 }

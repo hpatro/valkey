@@ -29,19 +29,25 @@ typedef struct metricsEntry {
     sds throttler_type;
     int num_clients_throttled;
     long long num_commands_throttled;
+    long long num_commands_rejected;
     tpsCalculator *incoming_tps;
 } metricsEntry;
 
 typedef struct throttler {
-    bool cleanup;                        /* true once deregistered; freed when its queue drains */
-    throttleCriteriaProc *criteria_proc; /* callback defining throttling criteria */
-    long long time_event_id;             /* timer event id for throttlerTimeProc */
-    void *priv_data;                     /* private data for use by the criteria_proc */
-    tokenBucket *bucket;                 /* token bucket: 1 token = 1 operation */
-    list *client_queue;                  /* clients currently queued for throttling */
-    listNode *ln;                        /* my node in throttler_list */
-    monotime rate_below_guardrail_since; /* timestamp when rate dropped below guardrail, or 0 */
-    metricsEntry *metrics;               /* reference to the named metrics object */
+    bool cleanup;                                 /* true once deregistered; freed when its queue drains */
+    bool serial_release;                          /* release one queued client per timer firing */
+    bool in_timer;                                /* throttlerTimeProc is running for this throttler */
+    throttleShouldRejectProc *should_reject_proc; /* reject instead of queueing, or NULL */
+    throttleRejectProc *reject_proc;              /* adds the error reply; NULL disables rejection */
+    long long max_wait_us;                        /* reject queued clients waiting longer; 0 is no limit */
+    throttleCriteriaProc *criteria_proc;          /* callback defining throttling criteria */
+    long long time_event_id;                      /* timer event id for throttlerTimeProc */
+    void *priv_data;                              /* private data for use by the criteria_proc */
+    tokenBucket *bucket;                          /* token bucket: 1 token = 1 unit of cost (an operation, unless the throttler charges more) */
+    list *client_queue;                           /* clients currently queued for throttling */
+    listNode *ln;                                 /* my node in throttler_list */
+    monotime rate_below_guardrail_since;          /* timestamp when rate dropped below guardrail, or 0 */
+    metricsEntry *metrics;                        /* reference to the named metrics object */
 } throttler;
 
 /* Metrics hashtable callbacks. */
@@ -84,10 +90,17 @@ static metricsEntry *findMetrics(const char *name) {
     return m;
 }
 
-/* Compute how long to wait before the next token becomes available. */
+/* Compute how long to wait before the next token becomes available, or before the
+ * longest-queued client reaches its maximum wait. */
 static int waitTimeMs(throttler *t) {
     double ms = tokenBucket_msUntilAvailable(t->bucket, 1.0);
-    if (ms < 0 || ms >= MAX_WAIT_TIME_MS) return MAX_WAIT_TIME_MS;
+    if (ms < 0 || ms >= MAX_WAIT_TIME_MS) ms = MAX_WAIT_TIME_MS;
+    if (t->reject_proc && t->max_wait_us > 0 && listLength(t->client_queue) > 0) {
+        client *oldest = listNodeValue(listFirst(t->client_queue));
+        long long left_us = t->max_wait_us - (long long)elapsedUs(oldest->throttle_start);
+        double left_ms = left_us > 0 ? left_us / 1000.0 : 0;
+        if (left_ms < ms) ms = left_ms;
+    }
     return (int)ceil(ms);
 }
 
@@ -116,6 +129,39 @@ static void dequeueThrottledClient(client *c) {
     c->throttler = NULL;
     c->throttle_node = NULL;
     c->throttle_start = 0;
+    /* Time spent waiting in the queue is not idleness. Without this, the idle timeout could
+     * close the client as soon as it is released, before it runs and gets its reply. */
+    c->last_interaction = server.unixtime;
+}
+
+/* Reject the client's command. The reject proc may run module event handlers, which may
+ * deregister the throttler, so nothing in t is used after it returns. */
+static void rejectClient(throttler *t, client *c) {
+    t->metrics->num_commands_rejected++;
+    t->reject_proc(c, tokenBucket_msUntilAvailable(t->bucket, 1.0), t->priv_data);
+}
+
+/* Reject queued clients that have waited longer than the throttler's maximum while no token
+ * is available. The queue is in arrival order, so they are at its head. If a token is
+ * available the head is released instead (by the caller), even past its maximum wait. Each
+ * rejected client is finished the way processCommand()'s caller finishes a rejected
+ * command, then queued for reprocessing so it resumes reading and runs any pipelined
+ * commands. The client is protected meanwhile: outside processCommand() nothing else keeps
+ * a module event handler from freeing it. */
+static void rejectExpiredClients(throttler *t) {
+    if (!t->reject_proc || t->max_wait_us <= 0) return;
+    while (!t->cleanup && listLength(t->client_queue) > 0) {
+        if (tokenBucket_msUntilAvailable(t->bucket, 1.0) == 0) break;
+        client *c = listNodeValue(listFirst(t->client_queue));
+        if ((long long)elapsedUs(c->throttle_start) < t->max_wait_us) break;
+        dequeueThrottledClient(c);
+        c->flag.throttle_multi = 0;
+        protectClient(c);
+        rejectClient(t, c);
+        commandProcessed(c);
+        queueClientForReprocessing(c);
+        unprotectClient(c);
+    }
 }
 
 static void consumeOtherThrottlers(client *c, throttler *except) {
@@ -140,6 +186,10 @@ static long long throttlerTimeProc(struct aeEventLoop *eventLoop, long long id, 
     monotime work_start;
     elapsedStart(&work_start);
 
+    /* A reject proc may deregister this throttler; freeing it is deferred to the end. */
+    t->in_timer = true;
+    rejectExpiredClients(t);
+
     while (listLength(t->client_queue) > 0 &&
            elapsedMs(work_start) < MAX_UNTHROTTLE_PROCESSING_TIME_MS &&
            tokenBucket_tryConsume(t->bucket, 1.0, false)) {
@@ -151,8 +201,13 @@ static long long throttlerTimeProc(struct aeEventLoop *eventLoop, long long id, 
         }
         serverAssert(c->argc > 0 && c->flag.pending_command && !c->flag.throttled);
         queueClientForReprocessing(c); // Read handler will be installed during reprocessing.
+        /* Released clients run together in the next beforeSleep(). With serial release,
+         * the next one is released only after this one has run, so a charge made after
+         * execution is seen before the next release. A deregistered throttler drains at once. */
+        if (t->serial_release && !t->cleanup) break;
     }
 
+    t->in_timer = false;
     if (listLength(t->client_queue) == 0) {
         t->time_event_id = AE_DELETED_EVENT_ID;
         /* This throttler is drained and ready to be freed. */
@@ -209,6 +264,11 @@ throttler *throttle_register(throttleCriteriaProc *criteria_proc,
 
     throttler *t = zmalloc(sizeof(throttler));
     t->cleanup = false;
+    t->serial_release = false;
+    t->in_timer = false;
+    t->should_reject_proc = NULL;
+    t->reject_proc = NULL;
+    t->max_wait_us = 0;
     t->criteria_proc = criteria_proc;
     t->time_event_id = AE_DELETED_EVENT_ID;
     t->priv_data = priv_data;
@@ -227,24 +287,23 @@ void throttle_deregister(throttler *t) {
     serverAssert(t != NULL);
     serverLog(LL_DEBUG, "Throttler deregistered: type=%s", t->metrics->throttler_type);
 
-    if (listLength(t->client_queue) == 0) {
+    if (listLength(t->client_queue) == 0 && !t->in_timer) {
         freeThrottler(t);
     } else {
+        /* Drained at an unlimited rate, and freed by the timer once the queue is empty. */
         t->cleanup = true;
         throttle_setRate(t, THROTTLE_UNLIMITED_RATE);
     }
 }
 
-void throttle_setRate(throttler *t, double ops_per_sec) {
+static double clampRate(double ops_per_sec) {
     serverAssert(ops_per_sec >= 0);
+    if (ops_per_sec < EPSILON) return 0;
+    if (ops_per_sec > THROTTLE_UNLIMITED_RATE) return THROTTLE_UNLIMITED_RATE;
+    return ops_per_sec;
+}
 
-    if (ops_per_sec < EPSILON) {
-        ops_per_sec = 0;
-    } else if (ops_per_sec > THROTTLE_UNLIMITED_RATE) {
-        ops_per_sec = THROTTLE_UNLIMITED_RATE;
-    }
-    tokenBucket_setRate(t->bucket, ops_per_sec);
-
+static void updateGuardrail(throttler *t, double ops_per_sec) {
     if (ops_per_sec <= THROTTLE_OPS_PER_SEC_GUARDRAIL) {
         if (t->rate_below_guardrail_since == 0) {
             elapsedStart(&t->rate_below_guardrail_since);
@@ -252,6 +311,19 @@ void throttle_setRate(throttler *t, double ops_per_sec) {
     } else {
         t->rate_below_guardrail_since = 0;
     }
+}
+
+void throttle_setRate(throttler *t, double ops_per_sec) {
+    ops_per_sec = clampRate(ops_per_sec);
+    tokenBucket_setRate(t->bucket, ops_per_sec);
+    updateGuardrail(t, ops_per_sec);
+}
+
+void throttle_setRateAndBurstTime(throttler *t, double ops_per_sec, double secs) {
+    serverAssert(secs >= 0);
+    ops_per_sec = clampRate(ops_per_sec);
+    tokenBucket_setRateAndBurstTime(t->bucket, ops_per_sec, secs);
+    updateGuardrail(t, ops_per_sec);
 }
 
 double throttle_adjustRate(throttler *t, double multiplier) {
@@ -286,6 +358,34 @@ double throttle_adjustRate(throttler *t, double multiplier) {
     return tokenBucket_getRate(t->bucket);
 }
 
+void throttle_setRejection(throttler *t,
+                           throttleShouldRejectProc *should_reject,
+                           throttleRejectProc *reject,
+                           long long max_wait_ms) {
+    serverAssert(max_wait_ms >= 0 && max_wait_ms <= THROTTLE_MAX_WAIT_MS_LIMIT);
+    t->should_reject_proc = reject ? should_reject : NULL;
+    t->reject_proc = reject;
+    t->max_wait_us = reject ? max_wait_ms * 1000 : 0;
+}
+
+void throttle_setSerialRelease(throttler *t, bool serial) {
+    t->serial_release = serial;
+}
+
+void throttle_setBurstTime(throttler *t, double secs) {
+    serverAssert(secs >= 0);
+    tokenBucket_setBurstTime(t->bucket, secs);
+}
+
+void throttle_charge(throttler *t, double tokens) {
+    serverAssert(tokens >= 0);
+    tokenBucket_tryConsume(t->bucket, tokens, true);
+}
+
+bool throttle_wouldThrottle(throttler *t) {
+    return listLength(t->client_queue) > 0 || tokenBucket_msUntilAvailable(t->bucket, 1.0) != 0;
+}
+
 void throttle_removeClient(client *c) {
     if (!c->flag.throttled) return;
 
@@ -310,10 +410,13 @@ bool throttle_throttleClientIfNeeded(client *c) {
 
     bool need_throttle = false;
     int match_count = 0;
-    /* Strictest throttler is the applicable throttler with the lowest rate.
-     * It is the most restrictive throttler the client needs to throttle at.
-     */
+    /* The strictest throttler is the applicable throttler that would admit the client last:
+     * one with a queue first, then the one whose next token is furthest away, and among equals
+     * the one with the lowest rate. Rates alone are not comparable, since throttlers may count
+     * tokens in different units. */
     throttler *strictest = NULL;
+    bool strictest_queued = false;
+    double strictest_wait_ms = 0;
     listNode *ln;
     listIter li;
     listRewind(throttler_list, &li);
@@ -324,15 +427,32 @@ bool throttle_throttleClientIfNeeded(client *c) {
         if (t->criteria_proc(c, t->priv_data)) {
             match_count++;
             tpsCalculator_record(t->metrics->incoming_tps, 1);
-            if (strictest == NULL || tokenBucket_getRate(t->bucket) < tokenBucket_getRate(strictest->bucket)) strictest = t;
+            bool queued = listLength(t->client_queue) > 0;
+            double wait_ms = tokenBucket_msUntilAvailable(t->bucket, 1.0);
+            if (wait_ms < 0) wait_ms = INFINITY; /* halted */
+            if (strictest == NULL ||
+                queued > strictest_queued ||
+                (queued == strictest_queued && wait_ms > strictest_wait_ms) ||
+                (queued == strictest_queued && wait_ms == strictest_wait_ms &&
+                 tokenBucket_getRate(t->bucket) < tokenBucket_getRate(strictest->bucket))) {
+                strictest = t;
+                strictest_queued = queued;
+                strictest_wait_ms = wait_ms;
+            }
         }
     }
 
     if (strictest != NULL) {
-        if (listLength(strictest->client_queue) == 0 &&
+        bool prefers_reject = strictest->should_reject_proc && strictest->should_reject_proc(c, strictest->priv_data);
+        if ((listLength(strictest->client_queue) == 0 || prefers_reject) &&
             tokenBucket_tryConsume(strictest->bucket, 1.0, false)) {
-            /* token available, consume and let command proceed. */
+            /* token available, consume and let command proceed. A client that prefers an error
+             * to waiting is not queued, so it does not wait behind queued clients either. */
             if (match_count > 1) consumeOtherThrottlers(c, strictest);
+        } else if (prefers_reject) {
+            /* no token available, and the client prefers an error to waiting. */
+            rejectClient(strictest, c);
+            need_throttle = true;
         } else {
             /* no token available, defer the command. */
             if (match_count > 1) c->flag.throttle_multi = 1;
@@ -350,6 +470,7 @@ void throttle_getMetrics(const char *metrics_name, throttleMetrics *metrics) {
 
     metrics->num_clients_throttled = m->num_clients_throttled;
     metrics->num_commands_throttled = m->num_commands_throttled;
+    metrics->num_commands_rejected = m->num_commands_rejected;
     metrics->incoming_tps = tpsCalculator_averageTps(m->incoming_tps);
     metrics->ops_per_sec = 0.0;
     metrics->oldest_client_delay_us = 0;
@@ -364,7 +485,7 @@ void throttle_getMetrics(const char *metrics_name, throttleMetrics *metrics) {
         metrics->ops_per_sec += tokenBucket_getRate(t->bucket);
         if (listLength(t->client_queue) > 0) {
             client *oldest = listNodeValue(listFirst(t->client_queue));
-            long delay_us = elapsedUs(oldest->throttle_start);
+            long long delay_us = (long long)elapsedUs(oldest->throttle_start);
             metrics->oldest_client_delay_us = MAX(metrics->oldest_client_delay_us, delay_us);
         }
     }
