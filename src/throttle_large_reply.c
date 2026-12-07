@@ -24,15 +24,12 @@ static const long long AUTO_BURST_MAX_BYTES = 256LL * 1024 * 1024;
 static const char *const METRICS_NAME = "large_reply_guard";
 
 static throttler *guard_throttler = NULL;
-static int registered_mode = LARGE_REPLY_GUARD_NO; /* mode guard_throttler was set up for */
 
 extern int ProcessingEventsWhileBlocked;
 
 static struct {
     long long charged_bytes;
     long long charged_commands;
-    long long dry_run_would_throttle;
-    long long dry_run_would_reject;
 } metrics = {0};
 
 static long long effectiveBurstBytes(void) {
@@ -59,23 +56,6 @@ static bool criteriaProc(client *c, void *priv_data) {
     /* While a busy script, a yielding module command or async loading runs, only file events
      * are processed, so a queued client would not be released until it ends. */
     if (ProcessingEventsWhileBlocked) return false;
-    if (throttleLargeReply_config.mode == LARGE_REPLY_GUARD_DRY_RUN) {
-        /* The framework may check the criteria more than once for a command (when other
-         * throttlers match too), so count each command once. */
-        if (!c->flag.large_reply_dry_counted) {
-            c->flag.large_reply_dry_counted = 1;
-            if (throttle_wouldThrottle(guard_throttler)) {
-                if (c->capa & CLIENT_CAPA_THROTTLE)
-                    metrics.dry_run_would_reject++;
-                else
-                    metrics.dry_run_would_throttle++;
-            } else {
-                /* Take the admission token yes-mode would take, so both see the same bucket. */
-                throttle_charge(guard_throttler, 1.0);
-            }
-        }
-        return false;
-    }
     return true;
 }
 
@@ -113,20 +93,16 @@ static void clearLargeReaderMarks(void) {
 }
 
 static void updateThrottler(void) {
-    int mode = throttleLargeReply_config.mode;
-    /* Leaving yes, or turning the guard off, releases queued clients: a deregistered
-     * throttler is drained at an unlimited rate. Dry-run then starts from a fresh bucket. */
-    if (guard_throttler && (mode == LARGE_REPLY_GUARD_NO || (registered_mode == LARGE_REPLY_GUARD_YES && mode != LARGE_REPLY_GUARD_YES))) {
-        throttle_deregister(guard_throttler);
+    if (!throttleLargeReply_enabled()) {
+        /* Queued clients are released: a deregistered throttler is drained at an unlimited
+         * rate. */
+        if (guard_throttler) throttle_deregister(guard_throttler);
         guard_throttler = NULL;
-    }
-    registered_mode = mode;
-    if (mode == LARGE_REPLY_GUARD_NO) {
         clearLargeReaderMarks();
         return;
     }
-    /* Kept registered while the mode stays the same: deregistering frees the bucket, which
-     * would forgive outstanding debt. */
+    /* Kept registered while the guard is on: deregistering frees the bucket, which would
+     * forgive outstanding debt. */
     if (!guard_throttler) {
         guard_throttler = throttle_register(criteriaProc, NULL, METRICS_NAME);
         /* Replies are charged after they are built, so queued large readers are released
@@ -134,10 +110,7 @@ static void updateThrottler(void) {
          * back, which stalls the main thread for everyone else. */
         throttle_setSerialRelease(guard_throttler, true);
     }
-    if (mode == LARGE_REPLY_GUARD_YES)
-        throttle_setRejection(guard_throttler, shouldRejectProc, rejectProc, throttleLargeReply_config.max_wait_ms);
-    else
-        throttle_setRejection(guard_throttler, NULL, NULL, 0);
+    throttle_setRejection(guard_throttler, shouldRejectProc, rejectProc, throttleLargeReply_config.max_wait_ms);
     applyRate();
 }
 
@@ -181,19 +154,11 @@ void throttleLargeReply_commandDone(client *c) {
     c->flag.large_reader = 1;
 }
 
-static const char *modeName(int mode) {
-    switch (mode) {
-    case LARGE_REPLY_GUARD_DRY_RUN: return "dry-run";
-    case LARGE_REPLY_GUARD_YES: return "yes";
-    default: return "no";
-    }
-}
-
 sds throttleLargeReply_sdscatInfoMetrics(sds info) {
     throttleMetrics m;
     throttle_getMetrics(METRICS_NAME, &m);
     info = sdscatprintf(info,
-                        "large_reply_guard_mode:%s\r\n"
+                        "large_reply_guard_enabled:%d\r\n"
                         "large_reply_guard_rate_bytes_per_sec:%lld\r\n"
                         "large_reply_guard_burst_bytes:%lld\r\n"
                         "large_reply_guard_charged_bytes:%lld\r\n"
@@ -201,10 +166,8 @@ sds throttleLargeReply_sdscatInfoMetrics(sds info) {
                         "large_reply_guard_throttled_commands:%lld\r\n"
                         "large_reply_guard_throttled_clients:%d\r\n"
                         "large_reply_guard_oldest_delay_us:%lld\r\n"
-                        "large_reply_guard_rejected_commands:%lld\r\n"
-                        "large_reply_guard_dry_run_would_throttle:%lld\r\n"
-                        "large_reply_guard_dry_run_would_reject:%lld\r\n",
-                        modeName(throttleLargeReply_config.mode),
+                        "large_reply_guard_rejected_commands:%lld\r\n",
+                        throttleLargeReply_config.enabled,
                         throttleLargeReply_config.bytes_per_sec,
                         effectiveBurstBytes(),
                         metrics.charged_bytes,
@@ -212,8 +175,6 @@ sds throttleLargeReply_sdscatInfoMetrics(sds info) {
                         m.num_commands_throttled,
                         m.num_clients_throttled,
                         m.oldest_client_delay_us,
-                        m.num_commands_rejected,
-                        metrics.dry_run_would_throttle,
-                        metrics.dry_run_would_reject);
+                        m.num_commands_rejected);
     return info;
 }

@@ -3853,7 +3853,6 @@ void resetClient(client *c) {
     c->flag.throttle_checked = 0;
     /* The large reply guard charges here, where the command's reply counter is cleared. */
     if (c->flag.large_reply_ran) throttleLargeReply_commandDone(c);
-    c->flag.large_reply_dry_counted = 0;
     c->net_output_bytes_curr_cmd = 0;
 
     /* Make sure the duration has been recorded to some command. */

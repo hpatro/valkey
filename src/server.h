@@ -1293,7 +1293,6 @@ typedef struct ClientFlags {
     uint64_t throttle_multi : 1;           /* Matches multiple throttlers */
     uint64_t large_reader : 1;             /* Last command's reply was charged by the large reply guard */
     uint64_t large_reply_ran : 1;          /* Command ran with the large reply guard on; charged at resetClient() */
-    uint64_t large_reply_dry_counted : 1;  /* Command already counted by the large reply guard's dry-run */
     uint64_t priority_source : 1;          /* Client connection originated from priority-subnets */
     uint64_t forkless_managed : 1;         /* Client is owned by forkless save. Written only on the
                                             * main thread. The save thread only reads it */

@@ -789,16 +789,14 @@ TEST_F(ThrottleTest, rethrottledClientKeepsTransportReadsPostponed) {
     freeFakeClient(c);
 }
 
-/* ---- throttle_charge / throttle_setBurstTime / throttle_wouldThrottle tests ---- */
+/* ---- throttle_charge / throttle_setBurstTime tests ---- */
 
 TEST_F(ThrottleTest, chargeCreatesDebtThatQueuesUntilRepaid) {
     throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
     throttle_setRate(t, 100.0);    /* bucket size 2 + 100*0.1 = 12, full */
     throttle_setBurstTime(t, 1.0); /* bucket size 102, still holds 12 */
-    EXPECT_FALSE(throttle_wouldThrottle(t));
 
     throttle_charge(t, 112.0); /* 12 - 112 = -100 */
-    EXPECT_TRUE(throttle_wouldThrottle(t));
 
     aeTimeProc *timeProc = NULL;
     void *clientData = NULL;
@@ -819,7 +817,6 @@ TEST_F(ThrottleTest, chargeCreatesDebtThatQueuesUntilRepaid) {
     EXPECT_CALL(mock, queueClientForReprocessing(c)).Times(1);
     EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
     EXPECT_FALSE(clientIsThrottled(c));
-    EXPECT_FALSE(throttle_wouldThrottle(t)); /* 1 token left */
     verifyThrottler("fake_throttler", 0, 1);
 
     throttle_deregister(t);
@@ -831,34 +828,14 @@ TEST_F(ThrottleTest, chargeDebtIsBoundedByBurst) {
     throttle_setRate(t, 100.0);
     throttle_setBurstTime(t, 0.5); /* bucket size 52 */
 
-    throttle_charge(t, 1000000.0); /* bounded at -52 */
-    fakeMonotimeUs += 500000;      /* -2 */
-    EXPECT_TRUE(throttle_wouldThrottle(t));
-    fakeMonotimeUs += 100000; /* +8 */
-    EXPECT_FALSE(throttle_wouldThrottle(t));
+    throttle_charge(t, 1000000.0); /* bounded at -52, not -999988 */
+    fakeMonotimeUs += 600000;      /* +8 tokens */
 
-    throttle_deregister(t);
-}
-
-TEST_F(ThrottleTest, wouldThrottleWhileClientsAreQueued) {
-    throttler *t = throttle_register(fakeWriteCriteria, NULL, "fake_throttler");
-    throttle_setRate(t, 0.0);
-
-    aeTimeProc *timeProc = NULL;
-    void *clientData = NULL;
-    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _))
-        .WillOnce(DoAll(SaveArg<2>(&timeProc), SaveArg<3>(&clientData), Return(1)));
+    /* Admitted at once: without the bound, the debt would take hours to repay. */
+    EXPECT_CALL(mock, aeCreateTimeEvent(_, _, _, _, _)).Times(0);
     client *c = createFakeClient(1, true);
-    EXPECT_TRUE(throttle_throttleClientIfNeeded(c));
-
-    /* Tokens are available again, but a queued client goes first. */
-    throttle_setRate(t, 100.0);
-    fakeMonotimeUs += 1000000;
-    EXPECT_TRUE(throttle_wouldThrottle(t));
-
-    EXPECT_CALL(mock, queueClientForReprocessing(c)).Times(1);
-    EXPECT_EQ(timeProc(server.el, 1, clientData), AE_NOMORE);
-    EXPECT_FALSE(throttle_wouldThrottle(t));
+    EXPECT_FALSE(throttle_throttleClientIfNeeded(c));
+    EXPECT_FALSE(clientIsThrottled(c));
 
     throttle_deregister(t);
     freeFakeClient(c);

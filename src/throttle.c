@@ -382,10 +382,6 @@ void throttle_charge(throttler *t, double tokens) {
     tokenBucket_tryConsume(t->bucket, tokens, true);
 }
 
-bool throttle_wouldThrottle(throttler *t) {
-    return listLength(t->client_queue) > 0 || tokenBucket_msUntilAvailable(t->bucket, 1.0) != 0;
-}
-
 void throttle_removeClient(client *c) {
     if (!c->flag.throttled) return;
 

@@ -23,10 +23,6 @@
 
 typedef struct client client;
 
-#define LARGE_REPLY_GUARD_NO 0
-#define LARGE_REPLY_GUARD_DRY_RUN 1
-#define LARGE_REPLY_GUARD_YES 2
-
 /* One token of the guard's throttler is this many reply bytes. The throttle framework caps
  * rates at THROTTLE_UNLIMITED_RATE (1e7) tokens/sec, so one token per byte would cap the
  * budget at 10 MB/s. Config bounds follow from it. */
@@ -36,7 +32,7 @@ typedef struct client client;
 #define LARGE_REPLY_GUARD_MIN_THRESHOLD LARGE_REPLY_GUARD_TOKEN_BYTES
 
 struct throttleLargeReplyConfig {
-    int mode;                /* LARGE_REPLY_GUARD_NO / _DRY_RUN / _YES */
+    int enabled;             /* large-reply-guard yes/no */
     long long threshold;     /* Replies of at least this many bytes are charged. */
     long long bytes_per_sec; /* Budget for large-reply bytes across all clients. */
     long long burst;         /* Bytes that can go out at once after idle time; 0 is auto. */
@@ -45,7 +41,7 @@ struct throttleLargeReplyConfig {
 extern struct throttleLargeReplyConfig throttleLargeReply_config;
 
 static inline bool throttleLargeReply_enabled(void) {
-    return throttleLargeReply_config.mode != LARGE_REPLY_GUARD_NO;
+    return throttleLargeReply_config.enabled;
 }
 
 /* Register the throttler at startup if the guard is configured on. */

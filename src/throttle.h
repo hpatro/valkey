@@ -146,11 +146,6 @@ void throttle_setRateAndBurstTime(throttler *t, double ops_per_sec, double secs)
  * that match the throttler are then queued until the debt is repaid. */
 void throttle_charge(throttler *t, double tokens);
 
-/* Returns true if a client matching this throttler would be queued right now:
- * other clients are already queued, or the bucket holds less than one token.
- * Nothing is consumed. */
-bool throttle_wouldThrottle(throttler *t);
-
 /* Removes the client from the throttle queue. */
 void throttle_removeClient(client *c);
 

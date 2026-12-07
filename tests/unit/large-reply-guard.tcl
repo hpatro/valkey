@@ -29,7 +29,7 @@ start_server {tags {"large-reply-guard"} overrides {save {""}}} {
 
     test {Large reply guard is off by default} {
         assert_equal no [lindex [r config get large-reply-guard] 1]
-        assert_equal no [guard_info mode]
+        assert_equal 0 [guard_info enabled]
         r get big
         assert_equal 0 [guard_info charged_commands]
     }
@@ -59,7 +59,7 @@ start_server {tags {"large-reply-guard"} overrides {save {""}}} {
         # counted because the guard is on.
         set old [lindex [r config get commandlog-reply-larger-than] 1]
         r config set commandlog-reply-larger-than -1
-        reset_guard dry-run 1g 0
+        reset_guard yes 1g 0
         set bytes [guard_info charged_bytes]
         r get big
         assert_equal [expr {$bytes + [bulk_len $big_size]}] [guard_info charged_bytes]
@@ -119,18 +119,19 @@ start_server {tags {"large-reply-guard"} overrides {save {""}}} {
         $rd close
     }
 
-    test {Large reply guard dry-run counts but never delays} {
-        reset_guard dry-run 4096 0
-        set would [guard_info dry_run_would_throttle]
+    test {Large reply guard with a budget above the traffic charges but never delays} {
+        # The rollout starts this way: large replies are counted, nobody waits.
+        reset_guard yes 40g 0
+        set charged [guard_info charged_commands]
         set throttled [guard_info throttled_commands]
         r get big
         assert_lessthan [elapsed_ms ping] 100
-        assert_morethan [guard_info dry_run_would_throttle] $would
+        assert_equal [expr {$charged + 1}] [guard_info charged_commands]
         assert_equal $throttled [guard_info throttled_commands]
     }
 
     test {Large reply guard charges MULTI/EXEC once, at EXEC} {
-        reset_guard dry-run 1g 0
+        reset_guard yes 1g 0
         set charged [guard_info charged_commands]
         set bytes [guard_info charged_bytes]
         r multi
@@ -142,7 +143,7 @@ start_server {tags {"large-reply-guard"} overrides {save {""}}} {
     }
 
     test {Large reply guard charges EVAL what the script returns} {
-        reset_guard dry-run 1g 0
+        reset_guard yes 1g 0
         set charged [guard_info charged_commands]
         r eval {return server.call('get', KEYS[1])} 1 big
         assert_equal [expr {$charged + 1}] [guard_info charged_commands]
@@ -318,25 +319,6 @@ start_server {tags {"large-reply-guard"} overrides {save {""}}} {
         assert_lessthan $waited 1000
     }
 
-    test {Large reply guard releases queued clients when switched to dry-run} {
-        reset_guard yes 4096 0
-        set rd [valkey_deferring_client]
-        $rd get big
-        $rd ping
-        wait_for_condition 50 20 {
-            [guard_info throttled_clients] == 1
-        } else {
-            fail "large reader was not queued"
-        }
-        set start [clock milliseconds]
-        r config set large-reply-guard dry-run
-        $rd read
-        assert_equal PONG [$rd read]
-        assert_lessthan [expr {[clock milliseconds] - $start}] 1000
-        assert_equal 0 [guard_info throttled_clients]
-        $rd close
-    }
-
     test {Large reply guard checks postponed commands again after CLIENT PAUSE} {
         # 1 MB/s with a 1 MB burst: each 1 MB reply takes about 1 s to repay. Three clients
         # each read big twice; their second reads queue. They are released during the
@@ -412,19 +394,6 @@ start_server {tags {"large-reply-guard"} overrides {save {""}}} {
         r config set large-reply-guard-max-wait-ms 9223372036854775
         r config set large-reply-guard-max-wait-ms 0
     } {OK}
-
-    test {Large reply guard dry-run counts would-be rejections} {
-        reset_guard dry-run 4096 0
-        set rr [valkey_client]
-        $rr client capa throttle
-        set would_reject [guard_info dry_run_would_reject]
-        set rejected [guard_info rejected_commands]
-        $rr get big
-        assert_equal PONG [$rr ping]
-        assert_morethan [guard_info dry_run_would_reject] $would_reject
-        assert_equal $rejected [guard_info rejected_commands]
-        $rr close
-    }
 
     r config set large-reply-guard no
 }
