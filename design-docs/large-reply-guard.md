@@ -59,9 +59,9 @@ stateDiagram-v2
     state Ran <<choice>>
     [*] --> Normal
     Normal --> LargeReader: large reply, charged
-    LargeReader --> Normal: small reply
-    LargeReader --> LargeReader: large reply, budget positive
-    LargeReader --> Waiting: next command, budget in debt
+    LargeReader --> Normal: budget positive, small reply
+    LargeReader --> LargeReader: budget positive, large reply
+    LargeReader --> Waiting: budget in debt
     Waiting --> Ran: budget recovers, command runs
     Waiting --> LargeReader: refused with -THROTTLED (Part 2)
     Ran --> LargeReader: large reply
@@ -72,8 +72,12 @@ A large reply is one of at least `large-reply-guard-threshold` bytes.
 
 - **Normal:** the connection's last reply was small. Its commands run
   immediately and never draw from the budget.
-- **LargeReader:** its last reply was large and was charged. Its next command
-  runs only if the budget is positive.
+- **LargeReader:** its last reply was large and was charged, so its next
+  command checks the budget first. Each arrow leaving this state is that next
+  command: it runs at once if the budget is positive, and waits otherwise.
+  Either way the check is then done, so a small reply returns the connection
+  to Normal. The check falls on the command after a large reply because a
+  reply's size is only known once it has been built.
 - **Waiting:** the budget is in debt. The server stops reading from the
   connection until the budget recovers.
 
